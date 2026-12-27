@@ -40,6 +40,12 @@ Optional instant HTTPS quick tunnel during testing (`ENABLE_TUNNEL=1`):
 curl -fsSL https://raw.githubusercontent.com/wolf7666/Storage-server-/main/install.sh | PORT=25573 ENABLE_TUNNEL=1 bash
 ```
 
+## API Reference
+
+Full endpoint documentation — auth styles, both upload paths, signed media delivery, the 3-tier
+ingest, encode ladder, P2P migration, offload, keys and outbound webhooks — lives in
+**[`docs/API.md`](docs/API.md)**. Every endpoint in it was exercised against a live node.
+
 ## Security Model
 
 | Surface | Behaviour |
