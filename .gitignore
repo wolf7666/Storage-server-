@@ -4,5 +4,8 @@ data/
 *.log
 npm-debug.log*
 
+# runtime pid files written by the nsnode supervisor
+*.pid
+
 # build/handoff artifacts (never committed)
 dist/
