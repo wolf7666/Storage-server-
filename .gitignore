@@ -3,3 +3,6 @@ data/
 .env
 *.log
 npm-debug.log*
+
+# build/handoff artifacts (never committed)
+dist/
