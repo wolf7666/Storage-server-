@@ -15,6 +15,19 @@ function makeTempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'nsnode-test-'));
 }
 
+// Keep the suite hermetic. loadConfig() reads the repo's .env and only fills
+// process.env keys that are still unset, so a developer's local .env (an
+// ALLOW_OPEN_PANEL=1 preview toggle, a stray PANEL_PASSWORD, a different
+// DATA_DIR) would otherwise silently change test outcomes. Pinning the knobs
+// here makes the .env loader skip them; per-test startServer() overrides still
+// win because they are applied after process.env.
+for (const key of [
+  'ALLOW_OPEN_PANEL', 'PANEL_PASSWORD', 'API_KEY', 'HMAC_SECRET',
+  'DATA_DIR', 'ENABLE_HLS', 'SIGN_TTL_SEC', 'MAX_CONCURRENT_JOBS', 'FFMPEG_BIN', 'FFPROBE_BIN',
+]) {
+  if (!(key in process.env)) process.env[key] = '';
+}
+
 test('Bunny-like REST, TUS upload, signed Range 206 streaming, and embed player work end-to-end', async () => {
   const dataDir = makeTempDir();
   const apiKey = 'test-api-key-123';
@@ -447,6 +460,7 @@ test('Panel with no PANEL_PASSWORD is refused to remote clients but still auto-u
     API_KEY: 'sec-primary-key',
     HMAC_SECRET: 'sec-hmac-never-leaks',
     PANEL_PASSWORD: '',
+    ALLOW_OPEN_PANEL: '0',
     DATA_DIR: dataDir,
   });
   const port = await listen(server);
