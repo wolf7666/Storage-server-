@@ -168,10 +168,58 @@ function renderPlayerHtml({ video, streamUrl, hlsUrl, thumbUrl, qualityUrls = {}
 </html>`;
 }
 
+/** Client IP of a request, normalised for IPv4-mapped IPv6 sockets. */
+function clientIp(req) {
+  return String(req.socket?.remoteAddress || '').replace(/^::ffff:/i, '');
+}
+
+function isLoopback(req) {
+  const ip = clientIp(req);
+  return ip === '::1' || ip === 'localhost' || ip.startsWith('127.');
+}
+
+/**
+ * Should a node with no PANEL_PASSWORD hand out panel access to this request?
+ *
+ * Default is fail-closed: the panel is only auto-unlocked for loopback clients.
+ * Without this, a blank PANEL_PASSWORD (which is what .env.example ships) made
+ * the entire admin panel — uploads, encodes, key generation, deletion —
+ * readable and writable by anyone who could open the port on a public VPS.
+ * Opt back in explicitly with ALLOW_OPEN_PANEL=1.
+ */
+function panelGuardOpen(req, config) {
+  if (config.panelPassword) return false;
+  return Boolean(config.allowOpenPanel) || isLoopback(req);
+}
+
 function createApp(config) {
   const store = new NodeStore(config);
   const ingestQueue = [];
   let activeIngestCount = 0;
+
+  // Brute-force throttle for the panel password (in-memory, per client IP).
+  const LOGIN_WINDOW_MS = 10 * 60 * 1000;
+  const LOGIN_MAX_FAILS = 10;
+  const loginFails = new Map();
+
+  function loginThrottle(ip) {
+    const now = Date.now();
+    const rec = loginFails.get(ip);
+    if (!rec || rec.resetAt <= now) return { blocked: false, fails: 0, retryAfter: 0 };
+    return { blocked: rec.fails >= LOGIN_MAX_FAILS, fails: rec.fails, retryAfter: Math.ceil((rec.resetAt - now) / 1000) };
+  }
+
+  function recordLoginFail(ip) {
+    const now = Date.now();
+    const rec = loginFails.get(ip);
+    if (!rec || rec.resetAt <= now) loginFails.set(ip, { fails: 1, resetAt: now + LOGIN_WINDOW_MS });
+    else rec.fails += 1;
+    // bound the table so a spray of source IPs cannot grow it without limit
+    if (loginFails.size > 4096) {
+      for (const [k, v] of loginFails) if (v.resetAt <= now) loginFails.delete(k);
+      if (loginFails.size > 4096) loginFails.delete(loginFails.keys().next().value);
+    }
+  }
 
   store.addLog('info', 'server', `Storage node initialized (${store.videos.size} video(s) loaded)`, {
     dataDir: config.dataDir,
@@ -361,7 +409,7 @@ function createApp(config) {
     // Public UI dashboard shell
     if (pathname === '/' && (method === 'GET' || method === 'HEAD')) {
       const headers = { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' };
-      if (!config.panelPassword || isAuthorizedAdmin(req, url, config, store)) {
+      if (panelGuardOpen(req, config) || isAuthorizedAdmin(req, url, config, store)) {
         headers['set-cookie'] = sessionCookieHeader(req, createPanelSessionToken(config.hmacSecret));
       }
       res.writeHead(200, headers);
@@ -374,7 +422,7 @@ function createApp(config) {
       let authed = isAuthorizedPanelOrApi(req, url, config, store);
       const extra = {};
       let panelToken = '';
-      if (!authed && !config.panelPassword) {
+      if (!authed && panelGuardOpen(req, config)) {
         authed = true;
         panelToken = createPanelSessionToken(config.hmacSecret);
         extra['set-cookie'] = sessionCookieHeader(req, panelToken);
@@ -384,7 +432,7 @@ function createApp(config) {
       return json(res, 200, {
         ok: true,
         authenticated: authed,
-        needsLogin: Boolean(config.panelPassword) && !authed,
+        needsLogin: !authed && !panelGuardOpen(req, config),
         passwordProtected: Boolean(config.panelPassword),
         ...(panelToken ? { panelToken } : {}),
       }, extra);
@@ -393,13 +441,25 @@ function createApp(config) {
     if (pathname === '/api/panel/login' && method === 'POST') {
       const body = await readJson(req);
       const pass = String(body.password || '').trim();
-      const ok = !config.panelPassword
-        ? true
-        : (safeEqual(pass, config.panelPassword) || store.hasValidApiKey(pass));
-      if (!ok) {
-        store.addLog('warn', 'auth', 'Failed Web Panel login attempt');
-        return json(res, 401, { error: 'Invalid password' });
+      const ip = clientIp(req) || 'unknown';
+      const throttle = loginThrottle(ip);
+      if (throttle.blocked) {
+        store.addLog('warn', 'auth', `Panel login rate-limited for ${ip} (${throttle.fails} failed attempts)`, { ip });
+        return json(res, 429, { error: `Too many failed attempts. Try again in ${throttle.retryAfter}s.` }, { 'retry-after': String(throttle.retryAfter) });
       }
+      // No password configured: only loopback (or an explicit ALLOW_OPEN_PANEL=1) may in.
+      if (!config.panelPassword) {
+        if (!panelGuardOpen(req, config)) {
+          store.addLog('warn', 'auth', `Refused panel access from ${ip}: PANEL_PASSWORD is not set`, { ip });
+          return json(res, 403, { error: 'Panel disabled: set PANEL_PASSWORD in .env and restart to allow remote access.' });
+        }
+      } else if (!(safeEqual(pass, config.panelPassword) || store.hasValidApiKey(pass))) {
+        recordLoginFail(ip);
+        store.addLog('warn', 'auth', `Failed Web Panel login attempt from ${ip}`, { ip });
+        const left = Math.max(0, LOGIN_MAX_FAILS - (throttle.fails + 1));
+        return json(res, 401, { error: left > 0 ? `Invalid password (${left} attempt(s) left)` : 'Invalid password' });
+      }
+      loginFails.delete(ip);
       const panelToken = createPanelSessionToken(config.hmacSecret);
       store.addLog('info', 'auth', 'Web Panel session authenticated');
       return json(res, 200, { ok: true, authenticated: true, panelToken }, {
@@ -714,7 +774,6 @@ function createApp(config) {
         ok: true,
         endpoint: base,
         hostPort,
-        hmacSecret: config.hmacSecret,
         items,
       });
     }

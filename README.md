@@ -40,6 +40,19 @@ Optional instant HTTPS quick tunnel during testing (`ENABLE_TUNNEL=1`):
 curl -fsSL https://raw.githubusercontent.com/wolf7666/Storage-server-/main/install.sh | PORT=25573 ENABLE_TUNNEL=1 bash
 ```
 
+## Security Model
+
+| Surface | Behaviour |
+| --- | --- |
+| Web control panel | Requires `PANEL_PASSWORD` (or any valid API key). With `PANEL_PASSWORD` unset the panel auto-unlocks **only for loopback** (`127.0.0.1`/`::1`); remote clients get `403`. Opt into an unauthenticated public panel explicitly with `ALLOW_OPEN_PANEL=1`. |
+| Login attempts | Rate-limited per client IP — 10 failures / 10 min, then `429` with `Retry-After`. Failures are logged to the Live Logs tab. |
+| Stream / play / thumb / HLS / pull URLs | HMAC-SHA256 signed with a bounded `expires`; hotlink protection returns `403` for missing, forged or expired tokens. |
+| `HMAC_SECRET` | Server-side only. Never returned by any API endpoint — signing tokens require a server restart to rotate, so it is deliberately not exposed to the panel. |
+| Panel session | `HttpOnly` `ns_panel_session` cookie (`SameSite=Lax`, `Secure`+`SameSite=None` behind TLS), 7-day TTL, plus `X-Panel-Token` header support. |
+| CORS | `ALLOWED_ORIGINS` (default `*`); tighten this once Altare talks to the node. |
+
+Run `npm test` for the automated suite (8 tests), which covers upload, signed Range streaming, the ABR ladder, P2P pull migration, key lifecycle and all of the panel security behaviour above.
+
 ## Management Commands
 
 ```bash

@@ -421,3 +421,169 @@ test('Multi-quality ladder, ?quality= MP4 streaming, nested signed ABR HLS, and 
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+// ── Panel security: fail-closed default, no secret leak, brute-force throttle ──
+
+function externalIpv4() {
+  for (const addrs of Object.values(os.networkInterfaces())) {
+    for (const a of addrs || []) {
+      if (a.family === 'IPv4' && !a.internal && !a.address.startsWith('127.')) return a.address;
+    }
+  }
+  return null;
+}
+
+async function listen(server) {
+  await new Promise((r) => server.once('listening', r));
+  return server.address().port;
+}
+
+test('Panel with no PANEL_PASSWORD is refused to remote clients but still auto-unlocks on loopback', async (t) => {
+  const ext = externalIpv4();
+  const dataDir = makeTempDir();
+  const { server } = startServer({
+    HOST: '0.0.0.0',
+    PORT: '0',
+    API_KEY: 'sec-primary-key',
+    HMAC_SECRET: 'sec-hmac-never-leaks',
+    PANEL_PASSWORD: '',
+    DATA_DIR: dataDir,
+  });
+  const port = await listen(server);
+  const remote = `http://${ext || '169.254.0.1'}:${port}`;
+  const local = `http://127.0.0.1:${port}`;
+
+  try {
+    if (!ext) {
+      t.skip('no non-loopback interface available to simulate a remote client');
+    } else {
+      // 1. A remote caller must not be treated as an authenticated panel operator.
+      const sess = await (await fetch(`${remote}/api/panel/session`)).json();
+      assert.equal(sess.authenticated, false, 'remote must not be auto-authenticated');
+      assert.equal(sess.needsLogin, true, 'remote must be told to log in');
+
+      // 2. Logging in is refused outright — there is no password to guess.
+      for (const guess of ['', 'admin', 'password', 'nsnode', 'test', 'sec-primary-key']) {
+        const r = await fetch(`${remote}/api/panel/login`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ password: guess }),
+        });
+        assert.equal(r.status, 403, `remote login with "${guess}" must be 403, got ${r.status}`);
+      }
+
+      // 3. The public dashboard shell must not hand out a usable session cookie.
+      const home = await fetch(`${remote}/`);
+      assert.equal(home.status, 200, 'shell is still served so the operator sees the lock message');
+      assert.equal(home.headers.get('set-cookie'), null, 'shell must not set ns_panel_session for remote clients');
+
+      // 4. That cookie-free shell cannot then read admin data.
+      const videos = await fetch(`${remote}/api/videos`);
+      assert.equal(videos.status, 401);
+    }
+
+    // 5. Loopback ergonomics are preserved (local dev / preview still work).
+    const localSess = await (await fetch(`${local}/api/panel/session`)).json();
+    assert.equal(localSess.authenticated, true, 'loopback stays unlocked with no password set');
+    assert.equal(localSess.needsLogin, false);
+    // Node's fetch has no cookie jar, so replay the session token the way the panel does.
+    assert.ok(localSess.panelToken, 'loopback session should issue a panel token');
+    const localKeys = await fetch(`${local}/api/keys`, { headers: { 'X-Panel-Token': localSess.panelToken } });
+    assert.equal(localKeys.status, 200, 'loopback panel can still list keys');
+  } finally {
+    server.close();
+  }
+});
+
+test('ALLOW_OPEN_PANEL=1 opts back into an unauthenticated remote panel', async (t) => {
+  const ext = externalIpv4();
+  if (!ext) return t.skip('no non-loopback interface available');
+  const { server } = startServer({
+    HOST: '0.0.0.0',
+    PORT: '0',
+    API_KEY: 'open-panel-key',
+    HMAC_SECRET: 'open-hmac',
+    PANEL_PASSWORD: '',
+    ALLOW_OPEN_PANEL: '1',
+    DATA_DIR: makeTempDir(),
+  });
+  const port = await listen(server);
+  try {
+    const sess = await (await fetch(`http://${ext}:${port}/api/panel/session`)).json();
+    assert.equal(sess.authenticated, true, 'explicit opt-in must allow remote panel access');
+    const keys = await fetch(`http://${ext}:${port}/api/keys`, { headers: { 'X-Panel-Token': sess.panelToken } });
+    assert.equal(keys.status, 200);
+  } finally {
+    server.close();
+  }
+});
+
+test('GET /api/keys never exposes the HMAC signing secret', async () => {
+  const secret = 'hmac-secret-must-stay-server-side';
+  const { server } = startServer({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    API_KEY: 'leak-check-key',
+    HMAC_SECRET: secret,
+    PANEL_PASSWORD: 'panel-pass-123',
+    DATA_DIR: makeTempDir(),
+  });
+  const port = await listen(server);
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const login = await fetch(`${base}/api/panel/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ password: 'panel-pass-123' }),
+    });
+    const cookie = login.headers.get('set-cookie');
+    assert.ok(cookie, 'login should issue a panel session cookie');
+    const body = await (await fetch(`${base}/api/keys`, { headers: { cookie } })).text();
+    assert.ok(!body.includes(secret), 'response body must not contain the HMAC secret');
+    const parsed = JSON.parse(body);
+    assert.equal(parsed.hmacSecret, undefined, 'hmacSecret field must be absent');
+    // the panel still gets what it actually needs
+    assert.ok(Array.isArray(parsed.items) && parsed.items.length >= 1);
+    assert.ok(parsed.items[0].napiCommand.startsWith('/Napi '));
+  } finally {
+    server.close();
+  }
+});
+
+test('Panel password login is rate-limited against brute force', async () => {
+  const { server } = startServer({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    API_KEY: 'throttle-key',
+    HMAC_SECRET: 'throttle-hmac',
+    PANEL_PASSWORD: 'correct-horse-battery',
+    DATA_DIR: makeTempDir(),
+  });
+  const port = await listen(server);
+  const base = `http://127.0.0.1:${port}`;
+  const attempt = (password) => fetch(`${base}/api/panel/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ password }),
+  });
+  try {
+    let saw429 = false;
+    for (let i = 0; i < 14; i++) {
+      const r = await attempt('wrong-guess-' + i);
+      if (r.status === 429) {
+        saw429 = true;
+        assert.ok(Number(r.headers.get('retry-after')) > 0, '429 must carry Retry-After');
+        assert.match((await r.json()).error, /Too many failed attempts/);
+        break;
+      }
+      assert.equal(r.status, 401, `attempt ${i} should be 401 before the limit bites`);
+    }
+    assert.ok(saw429, 'repeated failures must eventually return 429');
+
+    // While blocked, even the correct password is refused (that is the point of a throttle).
+    const locked = await attempt('correct-horse-battery');
+    assert.equal(locked.status, 429);
+  } finally {
+    server.close();
+  }
+});

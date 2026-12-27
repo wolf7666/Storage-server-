@@ -39,6 +39,8 @@ function loadConfig(rootDir = path.join(__dirname, '..'), overrides = {}) {
     apiKey,
     hmacSecret,
     panelPassword: String(env.PANEL_PASSWORD || '').trim(),
+    // When PANEL_PASSWORD is unset the panel only unlocks on loopback unless this is 1.
+    allowOpenPanel: env.ALLOW_OPEN_PANEL === '1' || env.ALLOW_OPEN_PANEL === 'true',
     dataDir,
     videosDir: path.join(dataDir, 'videos'),
     thumbsDir: path.join(dataDir, 'thumbs'),
