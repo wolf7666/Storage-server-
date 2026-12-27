@@ -27,6 +27,9 @@ const { ingestVideoSource } = require('./extractor');
 const { startTransferPullJob } = require('./transfer');
 const { uploadToTelegramBotApi, uploadToDiscord } = require('./offload');
 const { sendSignedWebhook } = require('./webhooks');
+const { getDiskReport, getMemoryReport, invalidateUsageCache } = require('./system');
+
+const APP_ROOT = path.resolve(__dirname, '..');
 
 function parseRangeHeader(rawRange, size) {
   if (!rawRange) return { ok: true, start: 0, end: size - 1, partial: false };
@@ -485,14 +488,25 @@ function createApp(config) {
       ]);
       let playwrightAvailable = false;
       try { require.resolve('playwright'); playwrightAvailable = true; } catch {}
+      const memory = getMemoryReport();
       return json(res, 200, {
         ok: true,
         service: 'night-storage-node',
         uptimeSec: Math.round(process.uptime()),
         node: process.version,
         binaries: { ffmpeg: ffmpegVer, ytdlp: ytdlpVer, playwright: playwrightAvailable },
-        disk: getDiskStats(config.dataDir),
-        memory: { total: os.totalmem(), free: os.freemem(), rss: process.memoryUsage().rss },
+        disk: await getDiskReport({
+          appDir: APP_ROOT,
+          dataDir: config.dataDir,
+          quotaGb: config.diskQuotaGb,
+        }),
+        memory: {
+          total: memory.total,
+          free: memory.free,
+          rss: memory.rss,
+          source: memory.source,
+          hostTotal: memory.hostTotal,
+        },
         queue: { active: activeIngestCount, pending: ingestQueue.length },
       });
     }
@@ -818,8 +832,12 @@ function createApp(config) {
           duration: v.duration || 0,
           lastViewedAt: v.lastViewedAt || 0,
         }));
-      const totalMem = os.totalmem();
-      const freeMem = os.freemem();
+      const memory = getMemoryReport();
+      const disk = await getDiskReport({
+        appDir: APP_ROOT,
+        dataDir: config.dataDir,
+        quotaGb: config.diskQuotaGb,
+      });
       return json(res, 200, {
         ok: true,
         videos: {
@@ -835,15 +853,18 @@ function createApp(config) {
           daily: store.getDailyAnalytics(14),
           topVideos,
         },
-        disk: getDiskStats(config.dataDir),
+        disk,
         system: {
           hostname: os.hostname(),
           platform: `${os.platform()} ${os.arch()}`,
           uptimeSec: Math.round(process.uptime()),
           loadAvg: os.loadavg().map((n) => Number(n.toFixed(2))),
-          memTotal: totalMem,
-          memUsed: totalMem - freeMem,
-          rss: process.memoryUsage().rss,
+          memTotal: memory.total,
+          memUsed: memory.used,
+          memSource: memory.source,
+          memHostTotal: memory.hostTotal,
+          container: memory.container,
+          rss: memory.rss,
         },
         queue: { active: activeIngestCount, pending: ingestQueue.length },
       });
@@ -890,6 +911,7 @@ function createApp(config) {
         if (store.deleteDiskFile(f.relPath)) deletedCount++;
       }
       store.addLog('info', 'files', `Cleaned ${deletedCount} temporary file(s)`);
+      if (deletedCount) invalidateUsageCache(APP_ROOT);
       return json(res, 200, { ok: true, deletedCount });
     }
 
@@ -1051,6 +1073,7 @@ function createApp(config) {
         const removed = store.deleteVideo(id);
         if (!removed) return json(res, 404, { error: 'Video not found' });
         store.addLog('warn', 'videos', `Deleted video ${id} (${prev?.title || ''})`);
+        invalidateUsageCache(APP_ROOT); // free space changed; refresh the disk gauge
         return json(res, 200, { ok: true, deleted: id });
       }
     }

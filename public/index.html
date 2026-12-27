@@ -1194,19 +1194,28 @@
         $('ovViews').textContent = stats.views.totalViews;
         $('ovBandwidth').textContent = fmtBytes(stats.views.totalBytesServed) + ' served';
 
-        const diskUsedPct = health.disk.totalBytes ? Math.round((health.disk.usedBytes / health.disk.totalBytes) * 100) : 0;
-        $('ovDiskFree').textContent = fmtBytes(health.disk.freeBytes) + ' free';
-        $('ovDiskSub').textContent = `${fmtBytes(health.disk.usedBytes)} / ${fmtBytes(health.disk.totalBytes)} (${diskUsedPct}%)`;
-        $('ovDiskBar').style.width = diskUsedPct + '%';
+        // Inside a container statfs describes the HOST disk, not the plan. When no
+        // DISK_QUOTA_GB is declared we refuse to print the host number as if it were ours.
+        const d = health.disk;
+        const diskUsedPct = d.totalBytes ? Math.min(100, Math.round((d.usedBytes / d.totalBytes) * 100)) : 0;
+        if (d.source === 'host-filesystem') {
+          $('ovDiskFree').textContent = fmtBytes(d.measuredBytes || 0) + ' used';
+          $('ovDiskSub').textContent = `quota unset · host fs ${fmtBytes(d.hostFreeBytes || 0)} free (shared)`;
+          $('ovDiskBar').style.width = '0%';
+        } else {
+          $('ovDiskFree').textContent = fmtBytes(d.freeBytes) + ' free';
+          $('ovDiskSub').textContent = `${fmtBytes(d.usedBytes)} / ${fmtBytes(d.totalBytes)} (${diskUsedPct}%)${d.source === 'quota' ? ' · plan quota' : ''}`;
+          $('ovDiskBar').style.width = diskUsedPct + '%';
+        }
 
-        const memPct = stats.system.memTotal ? Math.round((stats.system.memUsed / stats.system.memTotal) * 100) : 0;
+        const memPct = stats.system.memTotal ? Math.min(100, Math.round((stats.system.memUsed / stats.system.memTotal) * 100)) : 0;
         $('ovUptime').textContent = `${health.uptimeSec}s up`;
         const tools = [
           health.binaries.ffmpeg ? 'ffmpeg' : null,
           health.binaries.ytdlp ? 'yt-dlp' : null,
           health.binaries.playwright ? 'chromium' : null,
         ].filter(Boolean).join(', ') || 'node-only';
-        $('ovTools').textContent = `${tools} · RAM ${memPct}%`;
+        $('ovTools').textContent = `${tools} · RAM ${memPct}%${stats.system.container && stats.system.memSource === 'host' ? ' (host)' : ` of ${fmtBytes(stats.system.memTotal)}`}`;
         $('ovMemBar').style.width = memPct + '%';
 
         $('pillQueue').textContent = health.queue.active + health.queue.pending;

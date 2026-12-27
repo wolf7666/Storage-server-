@@ -52,6 +52,13 @@ function loadConfig(rootDir = path.join(__dirname, '..'), overrides = {}) {
     maxVideoSizeBytes: Math.max(10, Number(env.MAX_VIDEO_SIZE_MB || 2048) || 2048) * 1024 * 1024,
     enableHls: env.ENABLE_HLS === '1' || env.ENABLE_HLS === 'true',
     signTtlSec: Math.max(60, Number(env.SIGN_TTL_SEC || 14400) || 14400),
+    // Real plan allowance. Inside a container statfs reports the HOST disk, so this
+    // is the only way the panel can show honest free space. 0 = not declared.
+    // Clamped: a typo like 1e99 must not turn the disk gauge into nonsense.
+    diskQuotaGb: (() => {
+      const n = Number(env.DISK_QUOTA_GB);
+      return Number.isFinite(n) ? Math.min(1_000_000, Math.max(0, n)) : 0;
+    })(),
     tlsCertFile: String(env.TLS_CERT_FILE || '').trim(),
     tlsKeyFile: String(env.TLS_KEY_FILE || '').trim(),
     ffmpegBin: String(env.FFMPEG_BIN || 'ffmpeg').trim(),

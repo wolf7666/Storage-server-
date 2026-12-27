@@ -24,6 +24,7 @@ function makeTempDir() {
 for (const key of [
   'ALLOW_OPEN_PANEL', 'PANEL_PASSWORD', 'API_KEY', 'HMAC_SECRET',
   'DATA_DIR', 'ENABLE_HLS', 'SIGN_TTL_SEC', 'MAX_CONCURRENT_JOBS', 'FFMPEG_BIN', 'FFPROBE_BIN',
+  'DISK_QUOTA_GB',
 ]) {
   if (!(key in process.env)) process.env[key] = '';
 }
@@ -529,6 +530,106 @@ test('ALLOW_OPEN_PANEL=1 opts back into an unauthenticated remote panel', async 
     assert.equal(keys.status, 200);
   } finally {
     server.close();
+  }
+});
+
+// statfs() and os.totalmem() describe the HOST when the process runs in a container,
+// which made the panel advertise 254 GB free on a 30 GB VPS plan. These lock in the
+// accounting fix: a declared quota must win, and the host numbers must stay labelled.
+test('disk and memory reports use the declared plan quota instead of the host filesystem', async () => {
+  const apiKey = 'quota-test-key';
+  const dataDir = makeTempDir();
+  const { server } = startServer({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    API_KEY: apiKey,
+    HMAC_SECRET: 'quota-test-hmac',
+    DISK_QUOTA_GB: '30',
+    DATA_DIR: dataDir,
+  });
+  const port = await listen(server);
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    const health = await (await fetch(`${base}/api/health`, { headers: { 'x-api-key': apiKey } })).json();
+    assert.equal(health.disk.source, 'quota', 'declared quota must be authoritative');
+    assert.equal(health.disk.totalBytes, 30 * 1024 ** 3);
+    assert.ok(health.disk.measuredBytes > 0, 'must measure this install\'s real footprint');
+    assert.ok(health.disk.usedBytes <= health.disk.totalBytes);
+    assert.ok(health.disk.freeBytes >= 0 && health.disk.freeBytes <= health.disk.totalBytes);
+    assert.ok(health.disk.hostTotalBytes >= 0, 'raw host size is still reported, separately');
+    assert.ok(['quota', 'host-filesystem', 'statfs'].includes(health.disk.source));
+
+    assert.ok(health.memory.total > 0 && health.memory.rss > 0);
+    assert.ok(['cgroup-v1', 'cgroup-v2', 'host'].includes(health.memory.source));
+    if (health.memory.source.startsWith('cgroup')) {
+      assert.ok(health.memory.total <= health.memory.hostTotal, 'cgroup limit must not exceed host RAM');
+    }
+
+    const stats = await (await fetch(`${base}/api/stats`, { headers: { 'x-api-key': apiKey } })).json();
+    assert.equal(stats.disk.source, 'quota');
+    assert.equal(stats.system.memTotal, health.memory.total, 'overview and stats must agree');
+  } finally {
+    server.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('an undeclared quota is labelled host-filesystem rather than passed off as the plan', async () => {
+  const apiKey = 'unlabelled-key';
+  const dataDir = makeTempDir();
+  const { server } = startServer({
+    HOST: '127.0.0.1',
+    PORT: '0',
+    API_KEY: apiKey,
+    HMAC_SECRET: 'unlabelled-hmac',
+    DISK_QUOTA_GB: '0',
+    DATA_DIR: dataDir,
+  });
+  const port = await listen(server);
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    const health = await (await fetch(`${base}/api/health`, { headers: { 'x-api-key': apiKey } })).json();
+    const { container } = health.disk;
+    assert.equal(
+      health.disk.source,
+      container ? 'host-filesystem' : 'statfs',
+      'a container without DISK_QUOTA_GB must not claim the host disk as its allowance',
+    );
+    assert.ok(health.disk.measuredBytes > 0, 'real usage is always measured');
+  } finally {
+    server.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('usage measurement sums files once and honours the cache invalidation', async () => {
+  const sys = require('../src/system');
+  const dir = makeTempDir();
+  const sub = path.join(dir, 'nested', 'deeper');
+  fs.mkdirSync(sub, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'a.bin'), Buffer.alloc(4096));
+  fs.writeFileSync(path.join(sub, 'b.bin'), Buffer.alloc(8192));
+  fs.symlinkSync(path.join(dir, 'a.bin'), path.join(sub, 'link.bin'));
+
+  try {
+    const first = await sys.measureBytes(dir);
+    assert.equal(first.bytes, 4096 + 8192, 'symlinks must not be counted or followed');
+
+    fs.writeFileSync(path.join(dir, 'c.bin'), Buffer.alloc(1024));
+    const cached = await sys.measureBytes(dir);
+    assert.equal(cached.bytes, first.bytes, 'a fresh cache must not re-scan');
+    assert.equal(cached.cached, true);
+
+    sys.invalidateUsageCache(dir);
+    const fresh = await sys.measureBytes(dir);
+    assert.equal(fresh.bytes, first.bytes + 1024, 'invalidation must force a re-scan');
+
+    const missing = await sys.measureBytes(path.join(dir, 'does-not-exist'));
+    assert.equal(missing.bytes, 0, 'unreadable directories must not throw');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 

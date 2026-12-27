@@ -46,6 +46,17 @@ Full endpoint documentation — auth styles, both upload paths, signed media del
 ingest, encode ladder, P2P migration, offload, keys and outbound webhooks — lives in
 **[`docs/API.md`](docs/API.md)**. Every endpoint in it was exercised against a live node.
 
+## Storage Reporting (set this on a VPS!)
+
+`DISK_QUOTA_GB` must be set to your plan's disk size. Inside a container the operating
+system reports the **host** machine's free disk, not your quota — Skyrex/Pterodactyl
+enforce limits out-of-band, so an unset value means the panel can only show the shared
+host filesystem (it is labelled as such) and cannot warn you before you hit the wall.
+
+```bash
+echo "DISK_QUOTA_GB=30" >> .env && nsnode restart
+```
+
 ## Security Model
 
 | Surface | Behaviour |

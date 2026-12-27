@@ -28,6 +28,27 @@ to tighten).
 | `GET /api/health` | Liveness, `node`, `binaries.{ffmpeg,ytdlp,playwright}`, `disk`, `memory`, `queue`. Cheap readiness probe. |
 | `GET /api/stats` | `videos{total,ready,processing,failed,totalBytes}`, `views{totalViews,totalBytesServed,daily[14],topVideos[]}`, `disk`, `system{hostname,loadAvg,memUsed,rss}`, `queue{active,pending}`. |
 
+
+### Disk & memory numbers inside a container
+
+`statfs()` and `os.totalmem()` describe the **host** machine when the process runs in
+Docker (Skyrex/Pterodactyl), so an untouched panel can advertise 254 GB free on a 30 GB
+plan. `disk.source` tells you which reality you are looking at:
+
+| `disk.source` | Meaning | `totalBytes` / `freeBytes` are… |
+| --- | --- | --- |
+| `quota` | `DISK_QUOTA_GB` is set | the plan allowance, minus this install's measured footprint |
+| `host-filesystem` | in a container, no quota declared | **host** numbers — informational only; the panel shows measured usage instead |
+| `statfs` | bare metal / VM | genuinely this machine's disk |
+
+Always-present companion fields: `measuredBytes` (real bytes this app occupies, from a
+60 s-cached walk of the install directory — symlinks skipped, hardlinks counted once),
+`hostTotalBytes`, `hostFreeBytes`, `container` (bool). `memory.source` is `cgroup-v1`,
+`cgroup-v2` or `host`; when a cgroup limit exists `memory.total` is the container limit,
+not the host RAM. Set `DISK_QUOTA_GB` to your plan size to make the gauge truthful.
+`DELETE /api/videos/:id` and `POST /api/files/clean-tmp` invalidate the usage cache
+immediately, so freed space shows up on the next refresh.
+
 ## 3. Video CRUD
 
 | Method | Path | Notes |
