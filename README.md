@@ -1,98 +1,101 @@
-# Night Storage Node (`Storage-server-`)
+# Agent Gateway
 
-Self-hosted Bunny Stream-like video storage, smart extractor (`yt-dlp` + `FFmpeg` + headless Chromium), resumable TUS uploader, signed HMAC streaming server, direct VPS-to-VPS transfer worker, and Telegram/Discord offload node.
+**Install this on a VPS. It hands you a token. You give that token to an AI agent —
+Claude, Copilot, Codex, Cursor, or your own — and the agent can work on your server:
+read and write files, run commands, pull and deploy code.**
 
-## Features (Bunny Stream Parity + Full Automation)
+That's the whole product. There is no dashboard, no login page, no video library.
+One Node process, zero runtime dependencies, ~22 tools over MCP.
 
-1. **Bunny-Compatible REST & TUS Resumable Upload**
-   - `POST /api/videos`, `GET /api/videos`, `GET/PATCH/DELETE /api/videos/:id`
-   - `POST /tus`, `HEAD /tus/:id`, `PATCH /tus/:id` (TUS 1.0.0 resumable chunked upload)
-   - `PUT /api/videos/:id/upload` & `PUT /api/videos/:id/thumb`
-2. **Smart 3-Tier Link Extractor (`POST /api/ingest`)**
-   - **Tier 1**: Direct HTTP stream with custom `Referer`, `Cookie`, `User-Agent`
-   - **Tier 2**: `yt-dlp` + `ffmpeg` (HLS `.m3u8`, DASH, embeds, `-movflags +faststart`)
-   - **Tier 3**: Headless Chromium (Playwright) stream sniffer for JS/Cloudflare-protected hosts
-3. **FFmpeg Auto-Processing**
-   - `ffprobe` metadata (`duration`, `width`, `height`, `videoCodec`, `audioCodec`)
-   - Auto cover thumbnail (`poster.jpg`) & optional HLS (`.m3u8` + `.ts`)
-   - SHA-256 verification hash
-4. **Signed Token Auth (Hotlink Protection)**
-   - `GET /stream/:id?token=...&expires=...` (`Range 206` seekable MP4)
-   - `GET /hls/:id/playlist.m3u8?token=...&expires=...`
-   - `GET /play/:id?token=...&expires=...` (responsive HTML5 embed player)
-   - `GET /thumb/:id?token=...&expires=...`
-5. **Server-to-Server Pull Migration (`POST /api/transfer/pull`)**
-   - New VPS pulls directly from old VPS (`GET /pull/:id`) with exact byte-size & SHA-256 verification.
-6. **Direct Telegram & Discord Offload (`POST /api/offload/:id`)**
-   - Uploads directly from VPS to Telegram DB & Discord (auto-splits via `ffmpeg` when needed).
-7. **Built-in Dashboard (`/`)**
-   - Paste `API_KEY` to test URL extraction, TUS file upload, video playback, signed URLs, and deletion.
-
-## One-Command Install (Ubuntu 24.04 Container / Skyrex VPS)
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/wolf7666/Storage-server-/main/install.sh | PORT=25573 bash
+```
+Claude / Copilot / Codex  ──HTTPS──►  gateway (your VPS)  ──►  your files, shell, git
+                                        ▲
+                                     token + scopes
 ```
 
-Optional instant HTTPS quick tunnel during testing (`ENABLE_TUNNEL=1`):
+## 60-second start
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/wolf7666/Storage-server-/main/install.sh | PORT=25573 ENABLE_TUNNEL=1 bash
+curl -fsSL https://raw.githubusercontent.com/wolf7666/Storage-server-/main/install.sh | bash
 ```
 
-## API Reference
+The installer ends with something like:
 
-Full endpoint documentation — auth styles, both upload paths, signed media delivery, the 3-tier
-ingest, encode ladder, P2P migration, offload, keys and outbound webhooks — lives in
-**[`docs/API.md`](docs/API.md)**. Every endpoint in it was exercised against a live node.
+```
+  AGENT GATEWAY IS LIVE
+  Endpoint     https://skilled-graduate-bright-activists.trycloudflare.com
+  MCP          https://…/mcp
 
-## AI Connector (Claude / Copilot / Codex)
+  ── YOUR TOKEN (shown once — store it in your password manager) ──────
+  Zm9vYmFyLWJhemlseC0uLi4
+```
 
-Set a `CONNECTOR_TOKEN` and the node exposes itself as an **MCP server** at `POST /mcp`
-(plus a REST mirror under `/connector/*`): an external coding agent can read and edit the
-install, run `git status`, deploy a branch with `deploy_pull` (tests + auto-rollback) and
-restart the service. Shell access is opt-in (`CONNECTOR_ALLOW_EXEC=1`), and
-`CONNECTOR_READONLY=1` makes a session read-only.
+Paste it into your agent:
 
 ```bash
-echo "CONNECTOR_TOKEN=$(openssl rand -hex 24)" >> .env && nsnode restart && nsnode connector
+claude mcp add --transport http vps https://<host>/mcp --header "Authorization: Bearer <TOKEN>"
 ```
 
-The token is a bearer credential that grants file control of your server — HTTPS only,
-never committed, blank it to switch the whole feature off (endpoints then 404).
-Full reference: **[docs/CONNECTOR.md](docs/CONNECTOR.md)**, including client configs for
-Claude Desktop/Code, VS Code Copilot and Codex CLI, and the `vps-control.yml` Action relay.
+Then talk to it:
 
-## Storage Reporting (set this on a VPS!)
+> *List the files on my VPS, find why the app fails, fix it, run the tests, deploy.*
 
-`DISK_QUOTA_GB` must be set to your plan's disk size. Inside a container the operating
-system reports the **host** machine's free disk, not your quota — Skyrex/Pterodactyl
-enforce limits out-of-band, so an unset value means the panel can only show the shared
-host filesystem (it is labelled as such) and cannot warn you before you hit the wall.
+The agent's first call is usually `gateway_status`: it reports the workspace, the git
+HEAD, what your token may do, and honest disk/RAM numbers.
 
-```bash
-echo "DISK_QUOTA_GB=30" >> .env && nsnode restart
-```
+## What the agent gets
 
-## Security Model
-
-| Surface | Behaviour |
+| | |
 | --- | --- |
-| Web control panel | Requires `PANEL_PASSWORD` (or any valid API key). With `PANEL_PASSWORD` unset the panel auto-unlocks **only for loopback** (`127.0.0.1`/`::1`); remote clients get `403`. Opt into an unauthenticated public panel explicitly with `ALLOW_OPEN_PANEL=1`. |
-| Login attempts | Rate-limited per client IP — 10 failures / 10 min, then `429` with `Retry-After`. Failures are logged to the Live Logs tab. |
-| Stream / play / thumb / HLS / pull URLs | HMAC-SHA256 signed with a bounded `expires`; hotlink protection returns `403` for missing, forged or expired tokens. |
-| `HMAC_SECRET` | Server-side only. Never returned by any API endpoint — signing tokens require a server restart to rotate, so it is deliberately not exposed to the panel. |
-| Panel session | `HttpOnly` `ns_panel_session` cookie (`SameSite=Lax`, `Secure`+`SameSite=None` behind TLS), 7-day TTL, plus `X-Panel-Token` header support. |
-| CORS | `ALLOWED_ORIGINS` (default `*`); tighten this once Altare talks to the node. |
+| **Files** | list, read, regex search, write, find/replace, move, delete, mkdir — anywhere under `GATEWAY_ROOT`, atomic writes, "don't clobber what you didn't read" checks |
+| **Shell** | `shell_exec` with timeout, output caps and a scrubbed environment (no secrets leak into child processes) |
+| **Git** | status, log, diff, and `deploy_pull`: fetch → reset → `npm test` → **automatic rollback if the tests fail** → restart |
+| **Credentials** | mint/revoke scoped tokens for other agents (`admin` scope) |
+| **Observability** | status, resources, and the audit log of every action, including rejected ones |
 
-Run `npm test` for the automated suite (8 tests), which covers upload, signed Range streaming, the ABR ladder, P2P pull migration, key lifecycle and all of the panel security behaviour above.
+`read` · `write` · `exec` · `deploy` · `admin` — scopes decide what a token even *sees* in
+`tools/list`, and the server re-checks each call. `GATEWAY_ALLOW_EXEC=0` removes the shell
+tool entirely. Path confinement is enforced by `realpath` comparison, so `..`, absolute
+escapes and symlinks out of the workspace are rejected, and `.env`, `.git/`, `node_modules/`,
+`*.pem`, `*.key` and the credential file are protected even inside the root.
 
-## Management Commands
+## Docs
+
+- **[docs/GATEWAY.md](docs/GATEWAY.md)** — install details, every client config (Claude,
+  Copilot, Codex, VS Code, raw curl), the full tool table, security model, operations,
+  troubleshooting.
+- `nsnode connect` prints your live endpoint + config; `nsnode token list` shows who can
+  reach the box.
+
+## Development
 
 ```bash
-nsnode status   # check server liveness
-nsnode logs     # tail server logs
-nsnode restart  # restart node
-nsnode tunnel   # start instant trycloudflare.com HTTPS URL for testing
-nsnode key      # show PORT and API_KEY
+node server.js        # boots, prints the banner, listens on $PORT
+npm test              # 15 integration tests: HTTP against a real server, no mocks
+node tools/token-cli.js add --label me --scopes read,write --print-token
 ```
+
+Tests cover: first-run credential minting (and that the plaintext never hits disk),
+401/403 on every route, scope filtering of `tools/list`, the full file round-trip,
+path traversal / symlink / deny-list escapes, shell timeout + env scrubbing + the exec kill
+switch, masked `.env` editing, token mint/rotate/revoke (including the CLI hot-reloading
+into the live server), deploy branch validation, the restart switch, the audit trail,
+signed file links, and rate limiting.
+
+## Requirements
+
+Node ≥ 20 (the installer gets it for you), git, and outbound HTTPS if you want the
+Cloudflare tunnel. No inbound ports need to be opened for that tunnel to work.
+
+## Honest notes
+
+- **This is remote administration by design.** The token holder can edit your files and,
+  with the `exec` scope, run commands as the service user. Treat the token like an SSH key.
+- **Tokens are unrecoverable by design** — only SHA-256 hashes are stored. Lost it?
+  `nsnode token add --label me --print-token`.
+- **Never commit `.env` or `gateway-credentials.json`.** Both are gitignored; this repo is
+  public.
+- **Numbers are labelled.** Inside a container, disk/RAM come with `source: "quota" |
+  "cgroup" | "statfs"` so you can tell your allowance from the shared host's.
+
+MIT.

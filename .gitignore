@@ -1,7 +1,14 @@
 node_modules/
 data/
 .env
+.env.*
+!.env.example
 *.log
+
+# agent credentials — SHA-256 hashes of live tokens, never commit these
+gateway-credentials.json
+gateway-credentials.json.tmp
+agent-gateway-token.txt
 npm-debug.log*
 
 # runtime pid files written by the nsnode supervisor

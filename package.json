@@ -1,18 +1,27 @@
 {
-  "name": "night-storage-node",
-  "version": "1.0.0",
-  "description": "Self-hosted Bunny-like video storage, smart extractor (yt-dlp/ffmpeg/headless browser), signed streaming, and P2P VPS migration node.",
+  "name": "agent-gateway",
+  "version": "2.0.0",
+  "description": "Headless AI-agent gateway for a VPS: MCP + REST file, shell, git and deploy tools behind scoped bearer tokens. Install it, get a token, point Claude/Copilot/Codex at it.",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
+    "dev": "GATEWAY_VERBOSE_LOGS=1 node server.js",
+    "token": "node tools/token-cli.js",
     "test": "node --test test/*.test.js"
+  },
+  "bin": {
+    "agent-gateway": "server.js"
   },
   "engines": {
     "node": ">=20.0.0"
   },
-  "optionalDependencies": {
-    "playwright": "^1.50.0",
-    "telegram": "^2.26.22"
-  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "ai-agent",
+    "gateway",
+    "vps",
+    "devops"
+  ],
   "license": "MIT"
 }

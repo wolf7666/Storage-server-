@@ -7,7 +7,7 @@
  * filesystem and RAM when the process runs inside Docker (Skyrex/Pterodactyl, etc.),
  * because the container's overlayfs is backed by the host disk. A 30 GB VPS plan
  * happily reports "254 GB free" — and the operator fills it up until writes start
- * failing with ENOSPC, with no warning anywhere in the panel.
+ * failing with ENOSPC, with no warning anywhere the operator could see.
  *
  * So we separate three different numbers and never silently conflate them:
  *   • quota   — the plan limit the operator declares via DISK_QUOTA_GB
@@ -96,7 +96,7 @@ const usageCache = new Map(); // dir -> { at, bytes, files, pending }
 /**
  * Sum the real bytes a directory tree occupies (apparent file sizes; one physical
  * file counted once). Symlinks are never followed. Results are cached because the
- * panel polls this every refresh and node_modules alone holds tens of thousands of
+ * gateway reports this on every status call and node_modules alone holds tens of thousands of
  * inodes — 60 s of staleness is the right trade for a disk gauge.
  */
 function measureBytes(dir, opts = {}) {

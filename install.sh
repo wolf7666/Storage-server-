@@ -1,225 +1,260 @@
 #!/usr/bin/env bash
+# ============================================================================
+#  Agent Gateway installer — one command on a fresh VPS.
+#
+#    curl -fsSL https://raw.githubusercontent.com/<owner>/<repo>/main/install.sh | bash
+#
+#  Installs Node + git, clones the repo to /opt/night-storage-node, writes .env,
+#  starts the gateway under systemd, MINTS YOUR FIRST TOKEN AND PRINTS IT ONCE,
+#  and optionally opens a tunnel so an agent anywhere can reach it over HTTPS.
+# ============================================================================
 set -euo pipefail
 
 REPO_URL="${REPO_URL:-https://github.com/wolf7666/Storage-server-.git}"
 APP_DIR="${APP_DIR:-/opt/night-storage-node}"
-DATA_DIR="${DATA_DIR:-$APP_DIR/data}"
-PORT="${PORT:-25573}"
-ENABLE_TUNNEL="${ENABLE_TUNNEL:-0}"
+PORT="${PORT:-8790}"
+ENABLE_TUNNEL="${ENABLE_TUNNEL:-1}"
+TOKEN_LABEL="${TOKEN_LABEL:-owner}"
+TOKEN_SCOPES="${TOKEN_SCOPES:-read,write,exec,deploy,admin}"
 
-echo "==> Installing Night Storage Node (Ubuntu 24.04 Docker VPS)"
+log() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
+die() { printf '\033[1;31m!! %s\033[0m\n' "$*" >&2; exit 1; }
 
+# ------------------------------------------------------------------ packages
+if [ "$(id -u)" != "0" ]; then die "run as root (or: sudo bash install.sh)"; fi
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -y
-apt-get install -y curl ca-certificates git ffmpeg python3 gnupg unzip xz-utils
+if command -v apt-get >/dev/null 2>&1; then
+  log "Updating apt and installing git + curl"
+  apt-get update -qq
+  apt-get install -y -qq ca-certificates curl git xz-utils >/dev/null
+fi
 
-# Install Node.js 22 if missing or < 20
+# ------------------------------------------------------------------- node 22
 NEED_NODE=1
 if command -v node >/dev/null 2>&1; then
   NODE_MAJOR="$(node -v | sed 's/^v//' | cut -d. -f1)"
-  if [ "${NODE_MAJOR:-0}" -ge 20 ]; then NEED_NODE=0; fi
+  [ "${NODE_MAJOR:-0}" -ge 20 ] && NEED_NODE=0
 fi
 if [ "$NEED_NODE" -eq 1 ]; then
-  echo "==> Installing Node.js 22.x"
-  curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
-  apt-get install -y nodejs
+  log "Installing Node.js 22.x"
+  if command -v apt-get >/dev/null 2>&1; then
+    curl -fsSL https://deb.nodesource.com/setup_22.x | bash - >/dev/null
+    apt-get install -y -qq nodejs >/dev/null
+  else
+    ARCH="$(uname -m)"; case "$ARCH" in x86_64) A=x64;; aarch64) A=arm64;; *) A=$ARCH;; esac
+    curl -fsSL "https://nodejs.org/dist/v22.14.0/node-v22.14.0-linux-${A}.tar.xz" -o /tmp/node.tar.xz
+    tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1
+    rm -f /tmp/node.tar.xz
+  fi
 fi
+log "Using node $(node -v) / npm $(npm -v)"
 
-# Install latest yt-dlp static binary
-echo "==> Installing yt-dlp"
-curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp
-chmod a+rx /usr/local/bin/yt-dlp
-
-# Clone or update repo
+# -------------------------------------------------------- clone (never wipe)
 if [ -d "$APP_DIR/.git" ]; then
-  echo "==> Updating $APP_DIR"
-  git -C "$APP_DIR" pull --ff-only
+  log "Updating existing checkout in $APP_DIR (your .env and gateway-credentials.json are left alone)"
+  git -C "$APP_DIR" fetch --depth 1 origin >/dev/null
+  CUR="$(git -C "$APP_DIR" rev-parse HEAD)"
+  git -C "$APP_DIR" reset --hard FETCH_HEAD
+  NEW="$(git -C "$APP_DIR" rev-parse HEAD)"
+  [ "$CUR" != "$NEW" ] && log "Code moved $CUR -> $NEW" || log "Code already current at $CUR"
 else
-  echo "==> Cloning $REPO_URL -> $APP_DIR"
+  log "Cloning $REPO_URL -> $APP_DIR"
   git clone --depth 1 "$REPO_URL" "$APP_DIR"
 fi
-
 cd "$APP_DIR"
-echo "==> Installing Node dependencies + Playwright Chromium"
-npm install --omit=dev
-npx playwright install chromium --with-deps || npx playwright install chromium
 
-# Optional cloudflared for instant HTTPS quick-tunnel testing
-if ! command -v cloudflared >/dev/null 2>&1; then
-  ARCH="$(dpkg --print-architecture || echo amd64)"
-  curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${ARCH}" -o /usr/local/bin/cloudflared || true
-  chmod +x /usr/local/bin/cloudflared 2>/dev/null || true
-fi
-
-# Generate .env once if absent
-if [ ! -f "$APP_DIR/.env" ]; then
-  API_KEY="$(node -e "console.log(require('crypto').randomBytes(24).toString('hex'))")"
-  HMAC_SECRET="$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")"
-  PANEL_PASSWORD="$(node -e "console.log(require('crypto').randomBytes(10).toString('hex'))")"
-  CONNECTOR_TOKEN="$(node -e "console.log(require('crypto').randomBytes(24).toString('hex'))")"
-  cat > "$APP_DIR/.env" <<EOF
-PORT=$PORT
+# ---------------------------------------------------------------- generate .env
+if [ ! -f .env ]; then
+  log "Writing .env"
+  SIGNING_SECRET="$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")"
+  cat > .env <<EOF
+# Agent Gateway — generated $(date -u +%FT%TZ)
+PORT=${PORT}
 HOST=0.0.0.0
-PUBLIC_BASE_URL=
-API_KEY=$API_KEY
-HMAC_SECRET=$HMAC_SECRET
-PANEL_PASSWORD=$PANEL_PASSWORD
-# Blank PANEL_PASSWORD only unlocks the panel on loopback; keep this 0 on a public VPS.
-ALLOW_OPEN_PANEL=0
-# ---- AI connector: lets Claude / Copilot / Codex read+edit this install remotely ----
-# Whoever holds CONNECTOR_TOKEN can administer this server. Serve over HTTPS only,
-# and keep shell access and writes OFF until you actually need them.
-CONNECTOR_TOKEN=$CONNECTOR_TOKEN
-CONNECTOR_ALLOW_EXEC=0
-CONNECTOR_READONLY=0
-CONNECTOR_ROOT=.
-CONNECTOR_RATE_PER_MIN=240
-CONNECTOR_ALLOW_RESTART=1
+GATEWAY_ROOT=${APP_DIR}
+GATEWAY_SIGNING_SECRET=${SIGNING_SECRET}
+GATEWAY_ALLOW_EXEC=1
+GATEWAY_EXEC_TIMEOUT_SEC=120
+GATEWAY_MAX_FILE_MB=16
+GATEWAY_RATE_PER_MIN=300
+GATEWAY_BOOTSTRAP_SCOPES=${TOKEN_SCOPES}
+DEPLOY_BRANCH=main
 AUTO_SYNC_SEC=0
-# 1 = API + connector only, no web dashboard.
-HEADLESS=0
-DATA_DIR=$DATA_DIR
-MAX_CONCURRENT_JOBS=1
-DISK_QUOTA_GB=${DISK_QUOTA_GB:-0}
-MAX_VIDEO_SIZE_MB=2048
-ENABLE_HLS=0
-SIGN_TTL_SEC=14400
-FFMPEG_BIN=ffmpeg
-FFPROBE_BIN=ffprobe
-YTDLP_BIN=/usr/local/bin/yt-dlp
+TRUST_PROXY=1
+PUBLIC_URL=
 EOF
+  chmod 600 .env
+else
+  log "Keeping the existing .env (only PORT is guaranteed set)"
+  grep -q '^GATEWAY_SIGNING_SECRET=' .env || echo "GATEWAY_SIGNING_SECRET=$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")" >> .env
 fi
 
-# Install nsnode management CLI (works cleanly inside Docker without systemd)
+log "Installing dependencies (zero runtime deps — this is a fast no-op)"
+npm install --omit=dev --no-audit --no-fund >/dev/null 2>&1 || true
+
+# ------------------------------------------------------- first credential
+log "Minting the first agent credential"
+set +e
+TOKEN_OUT="$(node tools/token-cli.js add --label "$TOKEN_LABEL" --scopes "$TOKEN_SCOPES" --print-token --quiet 2>/tmp/token-cli.err)"
+RC=$?
+set -e
+if [ "$RC" -eq 0 ] && [ -n "$TOKEN_OUT" ]; then
+  TOKEN="$TOKEN_OUT"
+else
+  TOKEN=""
+  log "token-cli did not return a token; the service will bootstrap one on first start (see /tmp/token-cli.err)"
+fi
+chmod 600 gateway-credentials.json 2>/dev/null || true
+
+# ------------------------------------------------------------------ systemd
+if command -v systemctl >/dev/null 2>&1; then
+  log "Installing the systemd unit"
+  cat > /etc/systemd/system/night-storage.service <<EOF
+[Unit]
+Description=Agent Gateway (AI file/exec gateway for this VPS)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=${APP_DIR}
+ExecStart=$(command -v node) ${APP_DIR}/server.js
+Restart=always
+RestartSec=2
+Environment=NODE_ENV=production
+Environment=PORT=${PORT}
+User=root
+NoNewPrivileges=no
+LimitNOFILE=65536
+StandardOutput=append:/var/log/night-storage.log
+StandardError=inherit
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable night-storage.service >/dev/null 2>&1 || true
+  systemctl restart night-storage.service
+  sleep 2
+  systemctl --no-pager status night-storage.service | head -6 || true
+else
+  log "no systemd here — starting in the background instead"
+  nohup node server.js >> /var/log/night-storage.log 2>&1 &
+fi
+
+# ---------------------------------------------------------------- nsnode CLI
 cat > /usr/local/bin/nsnode <<'EOF'
 #!/usr/bin/env bash
-set -euo pipefail
-APP_DIR="/opt/night-storage-node"
-PID_FILE="$APP_DIR/node.pid"
-LOG_FILE="$APP_DIR/node.log"
-TUNNEL_PID="$APP_DIR/tunnel.pid"
-TUNNEL_LOG="$APP_DIR/tunnel.log"
-
-start_node() {
-  if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
-    echo "Night Storage Node already running (PID $(cat "$PID_FILE"))"
-    return
-  fi
-  cd "$APP_DIR"
-  nohup bash -c 'while true; do node server.js >> "'"$LOG_FILE"'" 2>&1; sleep 2; done' >/dev/null 2>&1 &
-  echo $! > "$PID_FILE"
-  sleep 2
-  echo "Night Storage Node started (supervisor PID $(cat "$PID_FILE"))"
-}
-
-stop_node() {
-  if [ -f "$PID_FILE" ]; then
-    pkill -P "$(cat "$PID_FILE")" 2>/dev/null || true
-    kill "$(cat "$PID_FILE")" 2>/dev/null || true
-    rm -f "$PID_FILE"
-  fi
-  pkill -f "$APP_DIR/server.js" 2>/dev/null || true
-  echo "Night Storage Node stopped"
-}
-
-print_napi() {
-  PORT_VAL="$(grep '^PORT=' "$APP_DIR/.env" | cut -d= -f2 || echo 25573)"
-  API_KEY_VAL="$(grep '^API_KEY=' "$APP_DIR/.env" | cut -d= -f2)"
-  HOST_VAL="$(tunnel_or_ip "$PORT_VAL")"
-  echo "/Napi ${HOST_VAL} ${API_KEY_VAL}"
-}
-
-print_connector() {
-  PORT_VAL="$(grep '^PORT=' "$APP_DIR/.env" | cut -d= -f2 || echo 25573)"
-  CONN_TOK="$(grep '^CONNECTOR_TOKEN=' "$APP_DIR/.env" | cut -d= -f2 || true)"
-  HOST_VAL="$(tunnel_or_ip "$PORT_VAL")"
-  echo "VPS_CONNECTOR_URL=${HOST_VAL}"
-  echo "VPS_CONNECTOR_TOKEN=${CONN_TOK}"
-  echo "MCP endpoint     =${HOST_VAL}/mcp   (Authorization: Bearer <token>)"
-}
-
-# The tunnel URL is the only address that actually answers from outside on a
-# NATted container, so prefer it over the allocation IP.
+# Operator control for the Agent Gateway: service, credentials, logs, tunnel.
+set -uo pipefail
+APP_DIR="${APP_DIR:-/opt/night-storage-node}"
+CRED() { (cd "$APP_DIR" && node tools/token-cli.js "$@"); }
 tunnel_or_ip() {
-  _port="$1"
-  _url="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$TUNNEL_LOG" 2>/dev/null | tail -1 || true)"
-  if [ -n "$_url" ]; then echo "$_url"; return; fi
-  _ip="$(curl -fsSL https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')"
-  echo "http://${_ip}:${_port}"
-}
-
-start_tunnel() {
-  if [ -f "$TUNNEL_PID" ] && kill -0 "$(cat "$TUNNEL_PID")" 2>/dev/null; then
-    grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$TUNNEL_LOG" | tail -n1 || true
-    return
+  local ip; ip="$(curl -fsS --max-time 4 https://api.ipify.org 2>/dev/null || hostname -I 2>/dev/null | awk '{print $1}')"
+  if command -v cloudflared >/dev/null 2>&1 && [ -f /etc/cloudflared/config.yml ]; then
+    grep -m1 -oE 'hostname: .*' /etc/cloudflared/config.yml | sed 's/hostname: */https:\/\//'
+  elif command -v cloudflared >/dev/null 2>&1 && [ -f /var/lib/nsnode/tunnel.url ]; then
+    cat /var/lib/nsnode/tunnel.url
+  else
+    echo "http://${ip}:${PORT:-8790}"
   fi
-  PORT_VAL="$(grep '^PORT=' "$APP_DIR/.env" | cut -d= -f2 || echo 25573)"
-  nohup cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:${PORT_VAL}" > "$TUNNEL_LOG" 2>&1 &
-  echo $! > "$TUNNEL_PID"
-  for _ in $(seq 1 20); do
-    URL="$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$TUNNEL_LOG" | tail -n1 || true)"
-    if [ -n "$URL" ]; then
-      echo "$URL"
-      return
-    fi
-    sleep 1
-  done
-  echo "Tunnel starting, check $TUNNEL_LOG"
 }
-
-case "${1:-status}" in
-  start) start_node ;;
-  stop) stop_node ;;
-  restart) stop_node; start_node ;;
-  sync)
-    BRANCH_VAL="$(git -C "$APP_DIR" rev-parse --abbrev-ref HEAD)"
-    git -C "$APP_DIR" fetch --depth 1 origin "$BRANCH_VAL"
-    git -C "$APP_DIR" reset --hard FETCH_HEAD
-    stop_node
-    start_node
-    echo "Synced $BRANCH_VAL and restarted (data/ and .env are untracked, so untouched)"
-    ;;
-  logs) tail -n "${2:-80}" -f "$LOG_FILE" ;;
-  tunnel) start_tunnel ;;
-  key) grep -E '^(PORT|API_KEY|PANEL_PASSWORD|CONNECTOR_TOKEN|PUBLIC_BASE_URL)=' "$APP_DIR/.env" ;;
-  napi) print_napi ;;
-  connector) print_connector ;;
-  status)
-    if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
-      echo "Running (PID $(cat "$PID_FILE"))"
-    else
-      echo "Stopped"
+case "${1:-}" in
+  start|stop|restart|status|logs)
+    if command -v systemctl >/dev/null 2>&1; then
+      [ "$1" = logs ] && exec tail -n "${2:-120}" -f /var/log/night-storage.log
+      exec systemctl "$1" night-storage.service
     fi
-    ;;
-  *) echo "Usage: nsnode {start|stop|restart|sync|status|logs|tunnel|napi|connector|key}" ;;
+    exec tail -n 80 /var/log/night-storage.log ;;
+  token)
+    shift; CRED "$@" ;;
+  endpoint)
+    tunnel_or_ip ;;
+  connect)
+    URL="$(tunnel_or_ip)"
+    echo "Endpoint   ${URL}/mcp"
+    echo "Token      (shown once at creation; hashes are stored, the plaintext is unrecoverable)"
+    [ -f /root/agent-gateway-token.txt ] && echo "           first token copy: /root/agent-gateway-token.txt"
+    echo "Mint one:  nsnode token add --label me --print-token"
+    echo
+    echo "Claude Code / Claude Desktop:"
+    echo "  claude mcp add --transport http vps ${URL}/mcp \\"
+    echo "    --header \"Authorization: Bearer <TOKEN>\""
+    echo
+    echo "curl smoke test:"
+    echo "  curl -s ${URL}/api/tools -H 'Authorization: Bearer <TOKEN>' | head -c 300" ;;
+  *)
+    echo "Usage: nsnode {start|stop|restart|status|logs|token|endpoint|connect}"
+    echo "       nsnode token {add|list|revoke|rotate} [--label x] [--scopes a,b]" ;;
 esac
 EOF
 chmod +x /usr/local/bin/nsnode
 
-nsnode restart
-
-PUBLIC_IP="$(curl -fsSL https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')"
-API_KEY_VAL="$(grep '^API_KEY=' "$APP_DIR/.env" | cut -d= -f2)"
-PANEL_PASS_VAL="$(grep '^PANEL_PASSWORD=' "$APP_DIR/.env" | cut -d= -f2 || true)"
-PORT_VAL="$(grep '^PORT=' "$APP_DIR/.env" | cut -d= -f2)"
-
-TUNNEL_URL=""
-if [ "$ENABLE_TUNNEL" = "1" ] && command -v cloudflared >/dev/null 2>&1; then
-  TUNNEL_URL="$(nsnode tunnel || true)"
+# ------------------------------------------------------------------- tunnel
+if command -v cloudflared >/dev/null 2>&1 || [ "$ENABLE_TUNNEL" = "1" ]; then
+  ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
+  if ! command -v cloudflared >/dev/null 2>&1; then
+    log "Installing cloudflared (outbound-only tunnel, no open ports)"
+    curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${ARCH}" -o /usr/local/bin/cloudflared \
+      && chmod +x /usr/local/bin/cloudflared || log "cloudflared download failed — use the LAN URL below"
+  fi
+  if command -v cloudflared >/dev/null 2>&1 && ! pgrep -f 'cloudflared.*tunnel' >/dev/null; then
+    log "Starting a quick HTTPS tunnel"
+    mkdir -p /var/lib/nsnode
+    nohup cloudflared tunnel --no-autoupdate --url "http://localhost:${PORT}" >/var/log/cloudflared.log 2>&1 &
+    for _ in $(seq 1 20); do
+      URL="$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /var/log/cloudflared.log | head -1 || true)"
+      [ -n "$URL" ] && break
+      sleep 1
+    done
+    if [ -n "$URL" ]; then
+      echo "$URL" > /var/lib/nsnode/tunnel.url
+      grep -q '^PUBLIC_URL=' .env || echo 'PUBLIC_URL=' >> .env
+      sed -i "s#^PUBLIC_URL=.*#PUBLIC_URL=${URL}#" .env
+      log "Tunnel: $URL"
+    fi
+  fi
 fi
 
-echo ""
-echo "============================================================"
-echo " Night Storage Node Installed & Running!"
-echo "============================================================"
-echo " Local/Direct URL : http://${PUBLIC_IP}:${PORT_VAL}"
-if [ -n "$TUNNEL_URL" ]; then
-echo " Instant HTTPS    : ${TUNNEL_URL}"
+# ------------------------------------------------------------------- report
+URL="$(nsnode endpoint)"
+PUBLIC_IP="$(curl -fsS --max-time 4 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')"
+cat <<EOF
+
+════════════════════════════════════════════════════════════════════════
+  AGENT GATEWAY IS LIVE
+════════════════════════════════════════════════════════════════════════
+  Endpoint     ${URL}
+  MCP          ${URL}/mcp        (POST JSON-RPC 2.0)
+  REST         ${URL}/api/tools/call
+  Direct IP    http://${PUBLIC_IP}:${PORT}   (only if your provider opens it)
+  Workspace    ${APP_DIR}
+  Shell tool   ${TOKEN_SCOPES}  → GATEWAY_ALLOW_EXEC=1
+
+  ── YOUR TOKEN (shown once — store it in your password manager) ──────
+EOF
+if [ -n "$TOKEN" ]; then
+  echo "  ${TOKEN}"
+else
+  echo "  (not minted here — run:  nsnode token add --label me --print-token)"
 fi
-echo " Dashboard        : http://${PUBLIC_IP}:${PORT_VAL}/"
-echo " Panel Password   : ${PANEL_PASS_VAL:-<none>}"
-echo " API Key          : ${API_KEY_VAL}"
-echo "------------------------------------------------------------"
-echo " Ready /Napi cmd  : /Napi ${PUBLIC_IP}:${PORT_VAL} ${API_KEY_VAL}"
-echo " CLI Helpers      : nsnode status | nsnode logs | nsnode tunnel | nsnode key"
-echo "============================================================"
+cat <<EOF
+
+  ── Hand it to your AI agent ──────────────────────────────────────────
+  Claude Code / Claude Desktop:
+    claude mcp add --transport http vps ${URL}/mcp \\
+      --header "Authorization: Bearer <TOKEN>"
+
+  Anything else (curl):
+    curl -s ${URL}/api/fs/list -H "Authorization: Bearer <TOKEN>"
+    curl -s -X POST ${URL}/api/exec -H "Authorization: Bearer <TOKEN>" \\
+      -H 'content-type: application/json' -d '{"command":"npm test"}'
+
+  Then say:  "list the files on my VPS and fix app.js"
+
+  Ops:   nsnode status | nsnode logs | nsnode token list | nsnode connect
+  Docs:  ${APP_DIR}/docs/GATEWAY.md
+════════════════════════════════════════════════════════════════════════
+EOF
+[ -n "$TOKEN" ] && printf '%s\n' "$TOKEN" > /root/agent-gateway-token.txt && chmod 600 /root/agent-gateway-token.txt \
+  && echo "Saved a copy to /root/agent-gateway-token.txt (delete it once your agent is connected)."
