@@ -104,6 +104,8 @@ test('connector is completely absent until a token is configured', async () => {
   try {
     // 404, not 401: an unconfigured node must not advertise that a connector exists.
     assert.equal((await request(port, 'POST', '/mcp', { token: 'anything', body: {} })).status, 404);
+    // the discovery hint must not advertise the endpoint either
+    assert.equal((await request(port, 'GET', '/mcp')).status, 404);
     assert.equal((await request(port, 'GET', '/connector/status', { token: 'anything' })).status, 404);
   } finally {
     server.close();

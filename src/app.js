@@ -426,6 +426,7 @@ function createApp(config) {
     // ---- AI connector endpoints (own token auth) ----
     if (pathname === '/mcp' && method === 'POST') return await connector.handleMcp(req, res);
     if (pathname === '/mcp' && method === 'GET') {
+      if (!connector.enabled()) return json(res, 404, { error: 'not found' });
       return json(res, 200, {
         ok: true,
         transport: 'mcp-streamable-http',
