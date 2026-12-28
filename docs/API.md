@@ -25,6 +25,7 @@ to tighten).
 
 | | |
 | --- | --- |
+| `POST /mcp` | MCP over Streamable HTTP (`initialize`, `tools/list`, `tools/call`, `ping`) — Bearer `CONNECTOR_TOKEN`. §14 |
 | `GET /api/health` | Liveness, `node`, `binaries.{ffmpeg,ytdlp,playwright}`, `disk`, `memory`, `queue`. Cheap readiness probe. |
 | `GET /api/stats` | `videos{total,ready,processing,failed,totalBytes}`, `views{totalViews,totalBytesServed,daily[14],topVideos[]}`, `disk`, `system{hostname,loadAvg,memUsed,rss}`, `queue{active,pending}`. |
 
@@ -231,6 +232,32 @@ Blank `PANEL_PASSWORD` unlocks the panel **for loopback only**; remote callers g
 unless `ALLOW_OPEN_PANEL=1`. Logins are throttled per IP at 10 failures / 10 min → `429`.
 
 ---
+
+## 14. AI connector — `/mcp` and `/connector/*`
+
+Authenticated by **`CONNECTOR_TOKEN`** (`Authorization: Bearer <token>` or
+`X-Connector-Token`), which is separate from the storage `API_KEY`. A blank token makes
+every connector route answer `404`, so an unconfigured node advertises nothing.
+
+| Route | Method | Purpose |
+| --- | --- | --- |
+| `/mcp` | POST | JSON-RPC 2.0 MCP transport (stateless, no session id) |
+| `/connector/status` | GET | identity, git HEAD, honest disk/RAM, video counts, advertised tools |
+| `/connector/logs` | GET | ring buffer (`limit`, `level`, `category`, `q`) |
+| `/connector/tools` | GET | MCP tool schemas as JSON |
+| `/connector/files` | GET | read (`path`, `offset`, `limit`) or list (`list=1`) |
+| `/connector/files` | POST/PUT | `{path, content, mode}` write |
+| `/connector/files` | PATCH | `{path, find, replace, all}` exact-string edit |
+| `/connector/call` | POST | `{name, arguments}` invoke any MCP tool |
+| `/connector/sync` | POST | `{branch, runTests, restart}` deploy; rolls back if tests fail |
+| `/connector/exec` | POST | `{command, timeoutMs}` — only with `CONNECTOR_ALLOW_EXEC=1` |
+| `/connector/env` | POST | `{action:'get'\|'set', updates, restart}`; secret values masked on read |
+| `/connector/restart` | POST | hand off to the supervisor |
+
+Guards: paths confined to `CONNECTOR_ROOT` (symlinks and traversal refused), `.env`,
+`.env.*`, `*.pem`, `*.key`, `id_rsa`, `.npmrc`, `.netrc`, `.git/**`, `node_modules/**`
+never exposed, per-IP rate limit, and an audit log entry (`category=connector`) for every
+write, edit, exec and env change. Client setup and the full tool list: [CONNECTOR.md](CONNECTOR.md).
 
 ## Recipes
 

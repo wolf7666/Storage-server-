@@ -52,6 +52,24 @@ function loadConfig(rootDir = path.join(__dirname, '..'), overrides = {}) {
     maxVideoSizeBytes: Math.max(10, Number(env.MAX_VIDEO_SIZE_MB || 2048) || 2048) * 1024 * 1024,
     enableHls: env.ENABLE_HLS === '1' || env.ENABLE_HLS === 'true',
     signTtlSec: Math.max(60, Number(env.SIGN_TTL_SEC || 14400) || 14400),
+    // ---- AI connector (remote file/shell control for Claude / Copilot / Codex) ----
+    // Empty token means the connector does not exist at all: a public repo must never
+    // ship an open remote-control endpoint by default.
+    connectorToken: String(env.CONNECTOR_TOKEN || '').trim(),
+    connectorRoot: path.resolve(rootDir, String(env.CONNECTOR_ROOT || '.').trim() || '.'),
+    connectorExec: env.CONNECTOR_ALLOW_EXEC === '1' || env.CONNECTOR_ALLOW_EXEC === 'true',
+    connectorReadOnly: env.CONNECTOR_READONLY === '1' || env.CONNECTOR_READONLY === 'true',
+    connectorRestart: env.CONNECTOR_ALLOW_RESTART !== '0',
+    connectorMaxFileBytes: Math.max(1024, Number(env.CONNECTOR_MAX_FILE_MB || 8) || 8) * 1024 * 1024,
+    connectorRatePerMin: Math.max(10, Number(env.CONNECTOR_RATE_PER_MIN || 240) || 240),
+    connectorDeny: String(env.CONNECTOR_DENY_GLOBS || '')
+      .split(',')
+      .map((g) => g.trim())
+      .filter(Boolean),
+    // Periodic `git fetch && reset --hard` so a push deploys without any Action run.
+    autoSyncSec: Math.max(0, Number(env.AUTO_SYNC_SEC || 0) || 0),
+    // Serve only the JSON API + connector (no web dashboard) — how the VPS is meant to run.
+    headless: env.HEADLESS === '1' || env.HEADLESS === 'true',
     // Real plan allowance. Inside a container statfs reports the HOST disk, so this
     // is the only way the panel can show honest free space. 0 = not declared.
     // Clamped: a typo like 1e99 must not turn the disk gauge into nonsense.

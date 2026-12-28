@@ -46,6 +46,23 @@ Full endpoint documentation — auth styles, both upload paths, signed media del
 ingest, encode ladder, P2P migration, offload, keys and outbound webhooks — lives in
 **[`docs/API.md`](docs/API.md)**. Every endpoint in it was exercised against a live node.
 
+## AI Connector (Claude / Copilot / Codex)
+
+Set a `CONNECTOR_TOKEN` and the node exposes itself as an **MCP server** at `POST /mcp`
+(plus a REST mirror under `/connector/*`): an external coding agent can read and edit the
+install, run `git status`, deploy a branch with `deploy_pull` (tests + auto-rollback) and
+restart the service. Shell access is opt-in (`CONNECTOR_ALLOW_EXEC=1`), and
+`CONNECTOR_READONLY=1` makes a session read-only.
+
+```bash
+echo "CONNECTOR_TOKEN=$(openssl rand -hex 24)" >> .env && nsnode restart && nsnode connector
+```
+
+The token is a bearer credential that grants file control of your server — HTTPS only,
+never committed, blank it to switch the whole feature off (endpoints then 404).
+Full reference: **[docs/CONNECTOR.md](docs/CONNECTOR.md)**, including client configs for
+Claude Desktop/Code, VS Code Copilot and Codex CLI, and the `vps-control.yml` Action relay.
+
 ## Storage Reporting (set this on a VPS!)
 
 `DISK_QUOTA_GB` must be set to your plan's disk size. Inside a container the operating

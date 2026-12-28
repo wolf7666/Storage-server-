@@ -28,8 +28,12 @@ const { startTransferPullJob } = require('./transfer');
 const { uploadToTelegramBotApi, uploadToDiscord } = require('./offload');
 const { sendSignedWebhook } = require('./webhooks');
 const { getDiskReport, getMemoryReport, invalidateUsageCache } = require('./system');
+const { createConnector } = require('./connector');
 
 const APP_ROOT = path.resolve(__dirname, '..');
+const APP_VERSION = (() => {
+  try { return require('../package.json').version || '0.0.0'; } catch { return '0.0.0'; }
+})();
 
 function parseRangeHeader(rawRange, size) {
   if (!rawRange) return { ok: true, start: 0, end: size - 1, partial: false };
@@ -229,6 +233,16 @@ function createApp(config) {
     port: config.port,
   });
 
+  // AI connector: MCP (tools/list, tools/call) plus a REST mirror, both guarded by
+  // CONNECTOR_TOKEN. Mounted before the API-key gate because it authenticates itself.
+  const connector = createConnector({
+    config,
+    store,
+    appRoot: APP_ROOT,
+    version: APP_VERSION,
+  });
+  const stopAutoSync = connector.startAutoSync();
+
   const dashboardPath = path.join(config.rootDir, 'public', 'index.html');
   const getDashboardHtml = () => (fs.existsSync(dashboardPath) ? fs.readFileSync(dashboardPath, 'utf8') : '<h1>Night Storage Node</h1>');
 
@@ -390,7 +404,7 @@ function createApp(config) {
     }
   }
 
-  return async function handleRequest(req, res) {
+  async function handleRequest(req, res) {
     const method = String(req.method || 'GET').toUpperCase();
     const url = new URL(req.url || '/', 'http://127.0.0.1');
     const pathname = url.pathname;
@@ -409,8 +423,33 @@ function createApp(config) {
       return `ns_panel_session=${encodeURIComponent(token)}; ${attrs.join('; ')}`;
     }
 
+    // ---- AI connector endpoints (own token auth) ----
+    if (pathname === '/mcp' && method === 'POST') return await connector.handleMcp(req, res);
+    if (pathname === '/mcp' && method === 'GET') {
+      return json(res, 200, {
+        ok: true,
+        transport: 'mcp-streamable-http',
+        endpoint: '/mcp',
+        usage: 'POST JSON-RPC 2.0 messages (initialize, tools/list, tools/call) with Authorization: Bearer <CONNECTOR_TOKEN>',
+        configured: connector.enabled(),
+      });
+    }
+    if (pathname === '/connector' || pathname.startsWith('/connector/')) {
+      return await connector.handleConnectorRest(req, res, url, pathname);
+    }
+
     // Public UI dashboard shell
     if (pathname === '/' && (method === 'GET' || method === 'HEAD')) {
+      if (config.headless) {
+        return json(res, 200, {
+          ok: true,
+          service: 'night-storage-node',
+          mode: 'headless',
+          version: APP_VERSION,
+          connector: connector.enabled() ? 'enabled (/mcp, /connector/status)' : 'disabled (set CONNECTOR_TOKEN)',
+          endpoints: ['/mcp', '/connector/status', '/connector/files', '/api/health', '/api/videos', '/tus', '/stream/:id'],
+        });
+      }
       const headers = { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' };
       if (panelGuardOpen(req, config) || isAuthorizedAdmin(req, url, config, store)) {
         headers['set-cookie'] = sessionCookieHeader(req, createPanelSessionToken(config.hmacSecret));
@@ -1168,7 +1207,10 @@ function createApp(config) {
     }
 
     return json(res, 404, { error: 'API route not found' });
-  };
+  }
+
+  handleRequest.stopAutoSync = stopAutoSync;
+  return handleRequest;
 }
 
 module.exports = { createApp, parseRangeHeader };
