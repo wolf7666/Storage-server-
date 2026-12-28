@@ -25,10 +25,11 @@ try {
 
 function banner({ config, gateway, boot, publicUrl }) {
   const lines = [];
-  const url = publicUrl || `http://${config.host}:${config.port}`;
+  const shown = publicUrl || `http://${config.host === '0.0.0.0' ? 'localhost' : config.host}:${config.port}`;
+  const url = shown.replace(/\/+$/, '');
   lines.push('');
   lines.push('════════════════════════ AGENT GATEWAY ════════════════════════');
-  lines.push(`  Listening      ${url.replace('0.0.0.0', 'localhost')}   (${config.tlsCertFile ? 'https' : 'http'}, pid ${process.pid})`);
+  lines.push(`  Listening      ${url}   (${config.tlsCertFile ? 'https' : 'http'}, pid ${process.pid}, all interfaces)`);
   lines.push(`  Workspace      ${gateway.workspace.root}`);
   lines.push(`  MCP endpoint   ${url}/mcp`);
   lines.push(`  REST mirror    ${url}/api/tools/call`);

@@ -158,6 +158,7 @@ function buildTools({ config, workspace, credentials, audit, log, identity, link
           version: identity.version,
           role: 'ai-agent gateway (headless)',
           workspace: { root, name: path.basename(root), maxFileMb: Math.round(config.maxFileBytes / 1024 / 1024) },
+          tools: { total: tools.length, forYou: visibleFor(ctx.credential).map((t) => t.name) },
           yourCredential: { id: ctx.credential.id, label: ctx.credential.label, scopes: ctx.credential.scopes },
           capabilities: {
             write: ctx.credential.scopes.includes('write'),
