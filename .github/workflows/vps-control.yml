@@ -1,0 +1,159 @@
+name: VPS Control (gateway relay)
+
+# Zero inbound ports needed: the GitHub-hosted runner reaches OUT to the gateway URL.
+# Use this when the AI agent lives on GitHub (Copilot/Codespaces) and cannot open a
+# socket to your VPS, or whenever you want a logged, auditable deploy trail.
+#
+# Required repository secrets:
+#   VPS_GATEWAY_URL    = https://<tunnel-or-host>   (no trailing slash)
+#   VPS_GATEWAY_TOKEN  = a gateway credential with at least the deploy scope
+#
+# workflow_dispatch ONLY — pushing code never runs this, so it costs nothing until a
+# human (or an agent with repo access) deliberately triggers it.
+#
+# Do NOT add a "mint token" step here: Actions logs of a public repository are public,
+# and a token printed once is a token you cannot un-print. Mint credentials with
+# `nsnode token add` over SSH, or let an already-connected agent call credentials_add.
+
+run-name: "${{ inputs.action }} on VPS"
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "What to do on the VPS"
+        required: true
+        default: "status"
+        type: choice
+        options:
+          - status
+          - sync
+          - logs
+          - restart
+          - exec
+      branch:
+        description: "Branch to deploy (action=sync). Blank = the checked-out branch."
+        required: false
+        default: ""
+        type: string
+      run_tests:
+        description: "Run npm test before restart, roll back on failure (action=sync)"
+        type: boolean
+        default: true
+      restart:
+        description: "Restart the service when code changed (action=sync)"
+        type: boolean
+        default: true
+      command:
+        description: "Shell command (action=exec). Needs GATEWAY_ALLOW_EXEC=1 and the exec scope."
+        required: false
+        default: ""
+        type: string
+      log_lines:
+        description: "How many audit log lines (action=logs)"
+        required: false
+        default: "80"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vps-control
+  cancel-in-progress: false
+
+jobs:
+  relay:
+    name: Call the agent gateway
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      BASE: ${{ secrets.VPS_GATEWAY_URL }}
+      TOKEN: ${{ secrets.VPS_GATEWAY_TOKEN }}
+      ACTION: ${{ inputs.action }}
+      BRANCH: ${{ inputs.branch }}
+      RUN_TESTS: ${{ inputs.run_tests }}
+      RESTART: ${{ inputs.restart }}
+      COMMAND: ${{ inputs.command }}
+      LOG_LINES: ${{ inputs.log_lines }}
+    steps:
+      - name: Check secrets
+        run: |
+          if [ -z "${BASE:-}" ] || [ -z "${TOKEN:-}" ]; then
+            echo "::error::Set repository secrets VPS_GATEWAY_URL and VPS_GATEWAY_TOKEN (nsnode endpoint prints the URL)."
+            exit 1
+          fi
+          case "$BASE" in
+            https://*) ;;
+            *) echo "::warning::VPS_GATEWAY_URL is not HTTPS — the bearer token crosses the wire in clear text." ;;
+          esac
+
+      - name: Call the gateway
+        run: |
+          set -euo pipefail
+          auth=(-H "Authorization: Bearer ${TOKEN}")
+          json=(-H 'content-type: application/json')
+          common=(-fsSL --max-time 600 --retry 2 --retry-delay 3)
+          call() { curl "${common[@]}" "${auth[@]}" "${json[@]}" -X POST -d "$2" "$BASE/api/tools/call"; }
+
+          case "$ACTION" in
+            status)
+              call x '{"name":"gateway_status","arguments":{}}' | tee result.json \
+                | jq '{workspace: .result.workspace, git, capabilities, disk: .result.disk, memory: .result.memory, caller: .result.caller}'
+              ;;
+            logs)
+              n="${LOG_LINES:-80}"
+              curl "${common[@]}" "${auth[@]}" "${BASE}/api/logs?limit=$n" \
+                | jq -r '.items[] | "\(.time) [\(.level)] \(.message)"'
+              ;;
+            sync)
+              payload=$(jq -n \
+                --arg branch "$BRANCH" \
+                --argjson runTests "$( [ "$RUN_TESTS" = "true" ] && echo true || echo false )" \
+                --argjson restart "$( [ "$RESTART" = "true" ] && echo true || echo false )" \
+                '{ runTests: $runTests, restart: $restart } + (if $branch == "" then {} else { branch: $branch } end)')
+              echo "request: $payload"
+              call deploy "$payload" | tee result.json | jq .result
+              after=$(jq -r '.result.after // "unknown"' result.json)
+              echo "### Deployed commit: \`$after\`" >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            restart)
+              call x '{"name":"service_restart","arguments":{}}' | jq .result
+              ;;
+            exec)
+              if [ -z "${COMMAND:-}" ]; then
+                echo "::error::action=exec needs the command input."
+                exit 1
+              fi
+              payload=$(jq -n --arg command "$COMMAND" '{ name: "shell_exec", arguments: { command: $command, timeoutSec: 480 } }')
+              call x "$payload" | tee result.json | jq '.result | {exitCode, signal, stdout, stderr, truncated, timedOut}'
+              code=$(jq -r '.result.exitCode // 1' result.json)
+              if [ "$code" != "0" ]; then
+                echo "::error::remote command exited $code"
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error::unknown action $ACTION"
+              exit 1
+              ;;
+          esac
+
+      - name: Post-deploy health check
+        if: ${{ inputs.action == 'sync' || inputs.action == 'restart' }}
+        run: |
+          set -euo pipefail
+          sleep 5
+          for i in 1 2 3 4 5 6; do
+            if curl -fsSL --max-time 20 "$BASE/health" -o health.json; then
+              if curl -fsSL --max-time 20 -H "Authorization: Bearer ${TOKEN}" "$BASE/api/status" -o result.json; then
+                echo "gateway is back up, HEAD=$(jq -r '.result.git.head // "?"' result.json)"
+              else
+                echo "gateway is answering /health; the deploy may still be restarting"
+              fi
+              exit 0
+            fi
+            echo "attempt $i: node not answering yet"; sleep 5
+          done
+          echo "::error::node did not come back — check 'nsnode logs' on the VPS"
+          exit 1
